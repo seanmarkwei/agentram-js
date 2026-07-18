@@ -1,0 +1,35 @@
+{
+  "name": "agentram-sdk",
+  "version": "0.1.0",
+  "description": "Persistent memory for AI agents in two API calls. The official TypeScript/JavaScript SDK for AgentRAM.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node test/smoke.mjs",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": ["ai", "agents", "memory", "llm", "agentram", "persistent-memory"],
+  "author": "Sean Markwei <hello@agentram.dev>",
+  "license": "MIT",
+  "homepage": "https://agentram.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/seanmarkwei/agentram-js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}
