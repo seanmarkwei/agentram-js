@@ -14,8 +14,16 @@
  * ```
  */
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 const DEFAULT_BASE_URL = "https://api.agentram.dev";
+
+/**
+ * The only value `resolve` accepts on `current()`. Deliberately spelled out:
+ * it is last-write-wins, with last-write-wins's failure mode, and nobody should
+ * opt into that by accident. Use the constant to avoid a typo, which the server
+ * rejects rather than quietly ignoring.
+ */
+export const LAST_WRITE_WINS = "last-write-wins";
 
 /** A stored memory as returned by `list()` and `search()`. */
 export interface MemoryRecord {
@@ -23,6 +31,23 @@ export interface MemoryRecord {
   value: string;
   created_at: string;
   expires_at?: string | null;
+}
+
+/** One entry in a key's assertion log. */
+export interface Assertion {
+  assertion_id: string;
+  value: string | null;
+  /** `live` is current, `superseded` was replaced, `retired` was ended. */
+  state?: "live" | "superseded" | "retired";
+  /** The assertion this one replaced, if any. */
+  supersedes?: string | null;
+  /** When the fact stops being true, if a boundary was set. */
+  valid_until?: string | null;
+  /** Who wrote it: an agent name or whatever identity you passed. */
+  written_by?: string | null;
+  /** Free-form project or session tag. */
+  context?: string | null;
+  written_at?: string;
 }
 
 /** A shared namespace returned by `createNamespace()`. */
@@ -66,6 +91,35 @@ export class AuthError extends AgentRAMError { constructor(m: string, s?: number
 export class InsufficientCreditsError extends AgentRAMError { constructor(m: string, s?: number) { super(m, s); this.name = "InsufficientCreditsError"; } }
 /** 404 - the memory does not exist or has expired. */
 export class NotFoundError extends AgentRAMError { constructor(m: string, s?: number) { super(m, s); this.name = "NotFoundError"; } }
+/**
+ * 409 - the assertion API could not give a single unambiguous answer.
+ *
+ * Thrown in two situations, told apart by whether `assertions` is populated:
+ *
+ * **A contested key** (from `current()`). Two or more live assertions exist and
+ * none supersedes the others, so returning one would be a guess. `assertions`
+ * holds every competing one, newest first. Resolve it by asserting a new value
+ * that supersedes one of them.
+ *
+ * **A stale supersede** (from `assertFact()` or `updateFact()`). The assertion
+ * you tried to supersede stopped being current before your write landed.
+ * `assertions` is empty. Re-read the key and try again.
+ */
+export class ConflictError extends AgentRAMError {
+  /** Competing live assertions, newest first. Empty for a stale supersede. */
+  readonly assertions: Assertion[];
+  /** The contested key, when the server reported one. */
+  readonly key?: string;
+  /** The agent the contested key belongs to, when the server reported one. */
+  readonly agentId?: string;
+  constructor(m: string, s?: number, conflict?: { assertions?: Assertion[]; key?: string; agent_id?: string }) {
+    super(m, s);
+    this.name = "ConflictError";
+    this.assertions = conflict?.assertions ?? [];
+    this.key = conflict?.key;
+    this.agentId = conflict?.agent_id;
+  }
+}
 /** 429 - too many requests (60/minute per API key). */
 export class RateLimitError extends AgentRAMError { constructor(m: string, s?: number) { super(m, s); this.name = "RateLimitError"; } }
 /** 5xx - server-side problem. Safe to retry shortly. */
@@ -73,12 +127,18 @@ export class ServerError extends AgentRAMError { constructor(m: string, s?: numb
 /** Any other non-success response. */
 export class APIError extends AgentRAMError { constructor(m: string, s?: number) { super(m, s); this.name = "APIError"; } }
 
-function errorFor(status: number, message: string): AgentRAMError {
+/**
+ * `payload` is the decoded response body, when there was one. A 409 carries the
+ * competing assertions in it, and they would otherwise be lost, so this is how
+ * they reach `ConflictError`.
+ */
+function errorFor(status: number, message: string, payload?: any): AgentRAMError {
   switch (status) {
     case 400: return new BadRequestError(message, status);
     case 401: return new AuthError(message, status);
     case 402: return new InsufficientCreditsError(message, status);
     case 404: return new NotFoundError(message, status);
+    case 409: return new ConflictError(message, status, payload?.conflict);
     case 429: return new RateLimitError(message, status);
   }
   if (status >= 500 && status <= 599) return new ServerError(message, status);
@@ -197,6 +257,169 @@ export class AgentRAM {
     return Array.isArray(data) ? data : [];
   }
 
+  /* ---- temporal memory: assertions ---- */
+
+  // Assertions are an append-only log for facts that change over time. Where
+  // store()/recall() overwrite in place and keep no history, an assertion
+  // records who wrote a value, when, and which earlier value it replaced.
+  //
+  // This is a separate keyspace from store()/recall(). An assertion named
+  // "invoice_number" and a memory named "invoice_number" are unrelated and do
+  // not see each other.
+
+  /**
+   * Record a fact as a new assertion. Costs 1 credit.
+   *
+   * Pass `supersedes` with the `assertion_id` this one replaces. Without it the
+   * write simply appends: if something is already live for this key, the key
+   * becomes *contested* and the next read throws `ConflictError` rather than
+   * guessing between them.
+   *
+   * Most of the time you want `updateFact()`, which links the supersede for
+   * you. Use this directly when you already know the `assertion_id`, which is
+   * the case when resolving a conflict.
+   *
+   * Give `validUntil` (an ISO 8601 instant) or `ttlDays` (a rolling window),
+   * never both.
+   */
+  async assertFact(
+    key: string,
+    value: string,
+    opts: {
+      supersedes?: string;
+      validUntil?: string;
+      ttlDays?: number;
+      writtenBy?: string;
+      context?: string;
+      agentId?: string;
+    } = {},
+  ): Promise<Assertion> {
+    const body: Record<string, unknown> = { agent_id: this.agent(opts.agentId), key, value };
+    if (opts.supersedes !== undefined) body.supersedes = opts.supersedes;
+    if (opts.validUntil !== undefined) body.valid_until = opts.validUntil;
+    if (opts.ttlDays !== undefined) body.ttl_days = opts.ttlDays;
+    if (opts.writtenBy !== undefined) body.written_by = opts.writtenBy;
+    if (opts.context !== undefined) body.context = opts.context;
+    return this.request<Assertion>("POST", "/assertion", { body });
+  }
+
+  /**
+   * Replace whatever is current for this key. Costs 2 credits.
+   *
+   * The everyday way to change a fact. It reads what is current, writes the new
+   * value linked to it as a supersede, and falls back to a plain first
+   * assertion when nothing is live yet. That link is what keeps the key from
+   * becoming contested, so ordinary single-writer use never sees a conflict.
+   *
+   * Two credits because it is a read plus a write.
+   *
+   * Throws `ConflictError` in two cases, both of which need you: the key is
+   * *already* contested (it will not pick a winner silently, so it hands you
+   * the competing assertions), or another writer changed the key between the
+   * read and the write, leaving your supersede target stale. Call it again to
+   * retry against the new current value.
+   */
+  async updateFact(
+    key: string,
+    value: string,
+    opts: {
+      validUntil?: string;
+      ttlDays?: number;
+      writtenBy?: string;
+      context?: string;
+      agentId?: string;
+    } = {},
+  ): Promise<Assertion> {
+    const agentId = this.agent(opts.agentId);
+    let supersedes: string | undefined;
+    try {
+      const snapshot = await this.request<Assertion>("GET", "/assertion", {
+        params: { agent_id: agentId, key },
+      });
+      supersedes = snapshot?.assertion_id;
+    } catch (e) {
+      // Nothing live yet, so this is the key's first assertion. Any other
+      // error, including ConflictError, is the caller's to handle.
+      if (!(e instanceof NotFoundError)) throw e;
+    }
+    return this.assertFact(key, value, { ...opts, agentId, supersedes });
+  }
+
+  /**
+   * Return the assertion that is currently true for this key. Costs 1 credit.
+   *
+   * Returns `null` when nothing is live, either because the key was never
+   * asserted, or it was retired, or it passed its `valid_until`. The returned
+   * record carries the value plus its provenance, and the `assertion_id` you
+   * need to supersede it.
+   *
+   * Throws `ConflictError` if the key is contested, rather than picking one of
+   * the competing values. Pass `resolve: LAST_WRITE_WINS` to accept the newest
+   * instead, which is safe to pass on every call: it does nothing at all unless
+   * there is a real conflict.
+   */
+  async current(
+    key: string,
+    opts: { resolve?: string; agentId?: string } = {},
+  ): Promise<Assertion | null> {
+    const params: Record<string, unknown> = { agent_id: this.agent(opts.agentId), key };
+    if (opts.resolve !== undefined) params.resolve = opts.resolve;
+    try {
+      return await this.request<Assertion>("GET", "/assertion", { params });
+    } catch (e) {
+      if (e instanceof NotFoundError) return null;
+      throw e;
+    }
+  }
+
+  /**
+   * Mark a key as no longer true, with nothing replacing it. Costs 1 credit.
+   *
+   * Use this when a fact stopped being the case and no new value took its
+   * place. Afterwards `current()` returns `null`, but the history is kept: the
+   * retirement is itself recorded as an assertion, with its own `writtenBy` and
+   * timestamp, so you can see who ended it and when. That is the difference
+   * from `delete()`, which erases a flat memory outright and leaves no trace.
+   *
+   * Returns true if something was retired, false if nothing was live.
+   */
+  async retire(
+    key: string,
+    opts: { writtenBy?: string; context?: string; agentId?: string } = {},
+  ): Promise<boolean> {
+    const body: Record<string, unknown> = { agent_id: this.agent(opts.agentId), key };
+    if (opts.writtenBy !== undefined) body.written_by = opts.writtenBy;
+    if (opts.context !== undefined) body.context = opts.context;
+    try {
+      await this.request("POST", "/assertion/retire", { body });
+      return true;
+    } catch (e) {
+      if (e instanceof NotFoundError) return false;
+      throw e;
+    }
+  }
+
+  /**
+   * Return every assertion ever written for this key, newest first. Costs 1 credit.
+   *
+   * The audit trail: each entry carries its value, `state` (`live`,
+   * `superseded` or `retired`), the `supersedes` link to what it replaced, and
+   * its provenance. This is what turns "why does the agent still think X?" into
+   * something you can read.
+   *
+   * `limit` defaults to 50 (max 200). Getting exactly `limit` entries back
+   * means there may be more, so raise the limit to see further.
+   */
+  async history(
+    key: string,
+    opts: { limit?: number; agentId?: string } = {},
+  ): Promise<Assertion[]> {
+    const data = await this.request<{ assertions?: Assertion[] }>("GET", "/assertion/history", {
+      params: { agent_id: this.agent(opts.agentId), key, limit: opts.limit ?? 50 },
+    });
+    return Array.isArray(data?.assertions) ? data.assertions : [];
+  }
+
   /* ---- account ---- */
 
   /** Return the current credit balance (free). */
@@ -221,7 +444,7 @@ export class AgentRAM {
       });
       if (!res.ok) {
         const payload = await safeJson(res);
-        throw errorFor(res.status, payload?.error ?? `HTTP ${res.status}`);
+        throw errorFor(res.status, payload?.error ?? `HTTP ${res.status}`, payload);
       }
     } finally {
       clearTimeout(timer);
@@ -272,7 +495,7 @@ export class AgentRAM {
           this.absorbCredits(payload.data);
         }
         if (!res.ok || (payload && payload.success === false)) {
-          const err = errorFor(res.status, payload?.error ?? `HTTP ${res.status}`);
+          const err = errorFor(res.status, payload?.error ?? `HTTP ${res.status}`, payload);
           if ((err instanceof RateLimitError || err instanceof ServerError) && attempt < this.maxRetries) {
             await sleep(500 * 2 ** attempt);
             continue;
