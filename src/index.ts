@@ -69,6 +69,28 @@ export interface AgentRAMOptions {
   maxRetries?: number;
 }
 
+/**
+ * One entry from `listFacts()`: what is currently true for a single key.
+ *
+ * `value` is absent when `contested` is true and no resolution was asked for,
+ * because the store will not pick between competing values on your behalf.
+ */
+export interface CurrentFact {
+  key: string;
+  value?: string | null;
+  /** True when two or more live assertions exist for this key. */
+  contested: boolean;
+  /** How many live assertions there are: 1 normally, 2+ when contested. */
+  assertion_count: number;
+  assertion_id?: string;
+  written_by?: string | null;
+  context?: string | null;
+  written_at?: string;
+  valid_until?: string | null;
+  /** Present only where a resolution strategy passed over a competing value. */
+  resolved?: string;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Errors                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -397,6 +419,41 @@ export class AgentRAM {
       if (e instanceof NotFoundError) return false;
       throw e;
     }
+  }
+
+  /**
+   * Return everything currently true for an agent, one entry per key. Costs 1 credit.
+   *
+   * The answer to "what does this agent know?". Each entry carries its `key`,
+   * `value` and provenance, plus `assertion_id` so you can supersede it without
+   * fetching the key again.
+   *
+   * A **contested** key (two live values, neither replacing the other) comes
+   * back marked `contested: true` with **no value**, because guessing one
+   * across a whole list is the same mistake as guessing on a single read. To
+   * see which values are competing, read that one key with `current()`, which
+   * throws `ConflictError` carrying them.
+   *
+   * Pass `resolve: LAST_WRITE_WINS` to fill contested entries in with the
+   * newest value instead. They stay marked `contested`, so you can still tell
+   * which ones were a judgement call.
+   *
+   * Retired keys and keys past their `valid_until` do not appear at all.
+   * `limit` defaults to 50 (max 200); getting exactly `limit` entries back
+   * means there may be more.
+   */
+  async listFacts(
+    opts: { resolve?: string; limit?: number; agentId?: string } = {},
+  ): Promise<CurrentFact[]> {
+    const params: Record<string, unknown> = {
+      agent_id: this.agent(opts.agentId),
+      limit: opts.limit ?? 50,
+    };
+    if (opts.resolve !== undefined) params.resolve = opts.resolve;
+    const data = await this.request<{ assertions?: CurrentFact[] }>("GET", "/assertions", {
+      params,
+    });
+    return Array.isArray(data?.assertions) ? data.assertions : [];
   }
 
   /**

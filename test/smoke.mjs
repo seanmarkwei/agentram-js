@@ -20,6 +20,7 @@ const ROUTES = {
   "POST /assertion": { status: 200, json: { success: true, data: { assertion_id: "id-new", key: "invoice", value: "1044", state: "live", credits_remaining: 990 } } },
   "GET /assertion": { status: 200, json: { success: true, data: { assertion_id: "id-old", key: "invoice", value: "1043", written_by: "agent-a", credits_remaining: 991 } } },
   "POST /assertion/retire": { status: 200, json: { success: true, data: { assertion_id: "id-tomb", state: "retired", cleared: 1 } } },
+  "GET /assertions": { status: 200, json: { success: true, data: { agent_id: "a", assertions: [{ key: "tone", value: "formal", contested: false, assertion_count: 1, assertion_id: "id-a" }, { key: "language", contested: true, assertion_count: 2 }], truncated: false } } },
   "GET /assertion/history": { status: 200, json: { success: true, data: { key: "invoice", assertions: [{ assertion_id: "id-new", state: "live" }, { assertion_id: "id-old", state: "superseded" }], truncated: false } } },
 };
 
@@ -79,6 +80,22 @@ await assert.rejects(async () => { await new AgentRAM({ apiKey: "x" }).store("k"
 
 
 /* ---- assertions (v0.2.0) ---- */
+
+// listFacts returns entries and flags a contested key without a value
+{
+  const facts = await ram.listFacts();
+  assert.equal(facts.length, 2);
+  assert.equal(facts[0].value, "formal");
+  assert.equal(facts[1].contested, true);
+  assert.equal(facts[1].value, undefined);
+}
+
+// listFacts passes resolve + limit through
+await ram.listFacts({ resolve: LAST_WRITE_WINS, limit: 10 });
+assert.ok(cap.url.includes("resolve=last-write-wins"));
+assert.ok(cap.url.includes("limit=10"));
+
+
 
 // assertFact sends supersedes + provenance
 await ram.assertFact("invoice", "1044", { supersedes: "id-old", writtenBy: "agent-a", context: "billing" });

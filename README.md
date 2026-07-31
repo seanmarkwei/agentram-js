@@ -55,6 +55,7 @@ await ram.listShared(ns.namespace_key);
 await ram.updateFact("invoice_number", "1044"); // replaces what's current (2 credits)
 await ram.current("invoice_number");            // the assertion true now | null
 await ram.retire("invoice_number");             // true | false (ends it, keeps the trail)
+await ram.listFacts();                          // everything currently true, one per key
 await ram.history("invoice_number");            // every version, newest first
 
 // Account
@@ -92,6 +93,22 @@ for (const a of await ram.history("invoice_number")) {
 `updateFact()` is the everyday call: it reads what is current and links the new
 value to it, so the chain stays intact. It costs 2 credits because it is a read
 plus a write.
+
+### Seeing everything at once
+
+`listFacts()` returns one entry per key, with the value and who wrote it:
+
+```ts
+for (const fact of await ram.listFacts()) {
+  if (fact.contested) console.log(fact.key, "needs resolving");
+  else console.log(fact.key, "=", fact.value, "by", fact.written_by);
+}
+```
+
+A contested key comes back flagged and **without a value**, for the same reason
+`current()` refuses one: guessing across a list is the same mistake as guessing
+on a single read. Pass `resolve: LAST_WRITE_WINS` to fill those in with the
+newest value. Retired and expired keys do not appear.
 
 ### When two writers disagree
 
